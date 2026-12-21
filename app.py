@@ -1,39 +1,42 @@
+
 import os
 import ast
 import operator
-import json
-import gradio as gr
-
+import tempfile
+import streamlit as st
 from groq import Groq
-from langchain_community.document_loaders import PyPDFLoader
+from pypdf import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 
-# API connection
-client = Groq(api_key=os.environ["GROQ_API_KEY"])
+st.set_page_config(page_title="SmartStudy AI", page_icon="📚")
+
+st.title("📚 SmartStudy AI")
+st.caption("Your personal AI-powered study assistant")
+
+api_key = os.environ.get("GROQ_API_KEY")
+
+if not api_key:
+    st.error("Please configure GROQ_API_KEY in Streamlit Secrets.")
+    st.stop()
+
+client = Groq(api_key=api_key)
 MODEL = "openai/gpt-oss-20b"
 
-vectorstore = None
-
-# Chatbot
 def chatbot(question):
     response = client.chat.completions.create(
         model=MODEL,
         messages=[
-            {
-                "role": "system",
-                "content": "You are SmartStudy AI. Explain concepts in simple English."
-            },
+            {"role": "system", "content": "You are SmartStudy AI. Explain in simple English with examples."},
             {"role": "user", "content": question}
-        ]
+        ],
+        temperature=0.5
     )
     return response.choices[0].message.content
 
-
-# Calculator
 def calculator(expression):
-    operations = {
+    allowed = {
         ast.Add: operator.add,
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
@@ -42,172 +45,140 @@ def calculator(expression):
         ast.Mod: operator.mod
     }
 
-    def evaluate(node):
+    def calculate(node):
         if isinstance(node, ast.Constant) and type(node.value) in (int, float):
             return node.value
-
-        if isinstance(node, ast.BinOp) and type(node.op) in operations:
-            return operations[type(node.op)](
-                evaluate(node.left),
-                evaluate(node.right)
+        if isinstance(node, ast.BinOp) and type(node.op) in allowed:
+            return allowed[type(node.op)](
+                calculate(node.left), calculate(node.right)
             )
-
         if isinstance(node, ast.UnaryOp) and type(node.op) in (ast.UAdd, ast.USub):
-            value = evaluate(node.operand)
+            value = calculate(node.operand)
             return value if isinstance(node.op, ast.UAdd) else -value
+        raise ValueError("Invalid expression")
 
-        raise ValueError("Invalid calculation")
+    return calculate(ast.parse(expression, mode="eval").body)
 
-    return evaluate(ast.parse(expression, mode="eval").body)
-
-
-# Summarizer
 def summarizer(text):
-    return chatbot("Summarize this text in simple bullet points:\n" + text)
-
-
-# PDF upload and RAG
-def upload_pdf(file):
-    global vectorstore
-
-    if file is None:
-        return "Please upload a PDF."
-
-    loader = PyPDFLoader(file)
-    documents = loader.load()
-
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50
-    )
-
-    chunks = splitter.split_documents(documents)
-
-    if not chunks:
-        return "No readable text found in PDF."
-
-    embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2"
-    )
-
-    vectorstore = FAISS.from_documents(chunks, embeddings)
-
-    return f"PDF processed successfully! {len(chunks)} chunks created."
-
-
-def pdf_chat(question):
-    if vectorstore is None:
-        return "Upload a PDF first."
-
-    docs = vectorstore.similarity_search(question, k=3)
-
-    context = "\n".join(doc.page_content for doc in docs)
-
     response = client.chat.completions.create(
         model=MODEL,
         messages=[
-            {
-                "role": "system",
-                "content": "Answer only using the provided PDF context. Say if the answer is unavailable."
-            },
-            {
-                "role": "user",
-                "content": f"Context:\n{context}\n\nQuestion: {question}"
-            }
-        ]
+            {"role": "system", "content": "Summarize the given text in simple English using bullet points."},
+            {"role": "user", "content": text}
+        ],
+        temperature=0.3
     )
-
     return response.choices[0].message.content
 
+def build_pdf_index(uploaded_file):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp:
+        temp.write(uploaded_file.getvalue())
+        path = temp.name
 
-# AI Agent
-def ai_agent(question):
-    prompt = """
-    Select one tool:
-    calculator, summarizer, pdf_search, chatbot.
+    try:
+        reader = PdfReader(path)
+        pages = [page.extract_text() or "" for page in reader.pages]
+        text = "\n".join(pages)
 
-    Return only JSON:
-    {"tool":"chatbot","input":"Explain Python"}
-    """
+        if not text.strip():
+            raise ValueError("No readable text found in this PDF.")
+
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=500, chunk_overlap=50
+        )
+        chunks = splitter.split_text(text)
+
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2"
+        )
+        return FAISS.from_texts(chunks, embeddings)
+    finally:
+        os.remove(path)
+
+def ask_pdf(question, index):
+    docs = index.similarity_search(question, k=3)
+    context = "\n\n".join(doc.page_content for doc in docs)
 
     response = client.chat.completions.create(
         model=MODEL,
         messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": question}
+            {"role": "system", "content": "Answer only using the provided PDF context. If unavailable, say so."},
+            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"}
         ],
-        temperature=0
+        temperature=0.2
     )
+    return response.choices[0].message.content
 
-    try:
-        content = response.choices[0].message.content.strip()
-        content = content.replace("```json", "").replace("```", "").strip()
-        result = json.loads(content)
+def ai_agent(question):
+    q = question.lower()
 
-        tool = result["tool"]
-        data = result["input"]
+    if any(word in q for word in ["calculate", "multiply", "plus", "minus", "divide"]):
+        expression = q.replace("calculate", "").strip()
+        expression = expression.replace("multiplied by", "*").replace("multiply", "*")
+        expression = expression.replace("divided by", "/").replace("divide", "/")
+        expression = expression.replace("plus", "+").replace("minus", "-")
+        return str(calculator(expression))
 
-        if tool == "calculator":
-            return str(calculator(data))
+    if "summarize" in q or "summary" in q:
+        return summarizer(question)
 
-        elif tool == "summarizer":
-            return summarizer(data)
+    if "pdf" in q:
+        return "Please upload your PDF in the PDF Assistant tab first."
 
-        elif tool == "pdf_search":
-            return pdf_chat(data)
+    return chatbot(question)
 
-        elif tool == "chatbot":
-            return chatbot(data)
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "💬 AI Chat", "📄 PDF Assistant", "📝 Summarizer",
+    "🧮 Calculator", "🤖 AI Agent"
+])
 
-        return "Unknown tool."
+with tab1:
+    question = st.text_input("Ask SmartStudy AI")
+    if st.button("Get Answer", key="chat"):
+        if question:
+            with st.spinner("Thinking..."):
+                st.write(chatbot(question))
 
-    except Exception as e:
-        return f"Agent error: {e}"
+with tab2:
+    uploaded_pdf = st.file_uploader("Upload a PDF", type=["pdf"])
+    if uploaded_pdf:
+        if st.button("Process PDF"):
+            with st.spinner("Processing PDF..."):
+                try:
+                    st.session_state.pdf_index = build_pdf_index(uploaded_pdf)
+                    st.success("PDF processed successfully!")
+                except Exception as e:
+                    st.error(str(e))
 
+    pdf_question = st.text_input("Ask a question from your PDF")
+    if st.button("Ask PDF", key="pdf"):
+        if pdf_question and "pdf_index" in st.session_state:
+            with st.spinner("Searching PDF..."):
+                st.write(ask_pdf(pdf_question, st.session_state.pdf_index))
+        else:
+            st.warning("Upload and process a PDF first.")
 
-# Web application
-with gr.Blocks(theme=gr.themes.Soft()) as demo:
+with tab3:
+    text_input = st.text_area("Paste text to summarize")
+    if st.button("Summarize"):
+        if text_input:
+            with st.spinner("Summarizing..."):
+                st.write(summarizer(text_input))
 
-    gr.Markdown("# 🎓 SmartStudy AI")
-    gr.Markdown("Your Personal Generative AI Study Assistant")
+with tab4:
+    expression = st.text_input("Enter calculation (example: 250 * 4)")
+    if st.button("Calculate"):
+        try:
+            st.success(f"Answer: {calculator(expression)}")
+        except Exception as e:
+            st.error(str(e))
 
-    with gr.Tab("AI Chat"):
-        q = gr.Textbox(label="Ask a Question")
-        b = gr.Button("Ask AI")
-        out = gr.Textbox(label="Answer")
-        b.click(chatbot, q, out)
-
-    with gr.Tab("PDF Assistant"):
-        file = gr.File(label="Upload PDF", file_types=[".pdf"], type="filepath")
-        upload = gr.Button("Process PDF")
-        status = gr.Textbox(label="Status")
-        upload.click(upload_pdf, file, status)
-
-        pdf_q = gr.Textbox(label="Ask your PDF")
-        pdf_b = gr.Button("Get Answer")
-        pdf_out = gr.Textbox(label="PDF Answer")
-        pdf_b.click(pdf_chat, pdf_q, pdf_out)
-
-    with gr.Tab("AI Agent"):
-        agent_q = gr.Textbox(label="Ask AI Agent")
-        agent_b = gr.Button("Run Agent")
-        agent_out = gr.Textbox(label="Agent Answer")
-        agent_b.click(ai_agent, agent_q, agent_out)
-
-    with gr.Tab("Study Tools"):
-        math_q = gr.Textbox(label="Calculator Expression")
-        math_b = gr.Button("Calculate")
-        math_out = gr.Textbox(label="Result")
-        math_b.click(
-            lambda x: str(calculator(x)),
-            math_q,
-            math_out
-        )
-
-        summary_q = gr.Textbox(label="Text to Summarize")
-        summary_b = gr.Button("Summarize")
-        summary_out = gr.Textbox(label="Summary")
-        summary_b.click(summarizer, summary_q, summary_out)
-
-
-demo.launch()
+with tab5:
+    agent_question = st.text_input("Give a task to SmartStudy AI Agent")
+    if st.button("Run Agent"):
+        if agent_question:
+            with st.spinner("Agent is working..."):
+                try:
+                    st.write(ai_agent(agent_question))
+                except Exception as e:
+                    st.error(str(e))
