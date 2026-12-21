@@ -54,6 +54,9 @@ Never upload your actual API key to GitHub.
 
 python app.py
 
+## Demo Video
+https://drive.google.com/file/d/17lvqrz7Zai3NKcN4MFR4rGv4TTX_3o1n/view?usp=drivesdk
+
 ## Project Objective
 
 The main objective of SmartStudy AI is to make learning easier
